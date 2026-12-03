@@ -6,3 +6,4 @@
 5. Uji tanpa perangkat keras: `python simulasi.py http://localhost:8000 rahasia-anda`
 6. Docs interaktif: http://localhost:8000/docs
 Reader ESP32 dan server inferensi memakai header `X-API-Key`; aplikasi memakai `Authorization: Bearer <token>`.
+Firmware ESP32 yang mengirim satu bacaan dengan format `{ "nomor", "id_reader", "lantai", "rssi" }` dapat memakai `POST /api/ble-scan`. Reader dan tag baru didaftarkan saat menerima bacaan pertama yang valid; URL server dan `X-API-Key` harus cocok dengan konfigurasi Railway.

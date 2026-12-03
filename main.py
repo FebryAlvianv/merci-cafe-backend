@@ -89,8 +89,41 @@ class Pesan(BaseModel):
     reader_id: str
     timestamp: int = 0
     readings: list[Bacaan]
+class ScanBle(BaseModel):
+    nomor: str
+    id_reader: str
+    lantai: int
+    rssi: int
 halus, terakhir = defaultdict(lambda: deque(maxlen=SAMPEL)), {}
 def rata(k): return sum(halus[k]) / len(halus[k])
+
+def _proses_bacaan(reader_id: str, tag_id: str, rssi: int, now: int) -> bool:
+    n = q("SELECT id_nomor FROM nomor_meja WHERE nomor=? AND aktif=1", (tag_id,))
+    if not n or rssi < RSSI_MIN:
+        return False
+    idn, k = n[0]["id_nomor"], (n[0]["id_nomor"], reader_id)
+    halus[k].append(rssi)
+    terakhir[k] = now
+    candidates = [(r, rata((i, r))) for (i, r), t in terakhir.items() if i == idn and now - t <= JENDELA]
+    if not candidates:
+        rid, rs = reader_id, float(rssi)
+    else:
+        rid, rs = max(candidates, key=lambda x: x[1])
+    cur = q("SELECT * FROM lokasi_terkini WHERE id_nomor=?", (idn,))
+    if cur and rid != cur[0]["id_reader"]:
+        ck = (idn, cur[0]["id_reader"])
+        cs = rata(ck) if halus[ck] and now - terakhir.get(ck, 0) <= JENDELA else -999
+        if rs < cs + HYST:
+            rid, rs = cur[0]["id_reader"], cs
+    rd = q("SELECT lantai,zona FROM reader WHERE id_reader=? AND aktif=1", (rid,))
+    if not rd:
+        return False
+    if cur and cur[0]["id_reader"] == rid:
+        run("UPDATE lokasi_terkini SET rssi=?, diperbarui_pada=? WHERE id_nomor=?", (round(rs), now, idn))
+    else:
+        run("INSERT OR REPLACE INTO lokasi_terkini VALUES(?,?,?,?,?,?)", (idn, rid, rd[0]["lantai"], rd[0]["zona"], round(rs), now))
+        run("INSERT INTO riwayat_lokasi(id_nomor,id_reader,lantai,zona,rssi,waktu) VALUES(?,?,?,?,?,?)", (idn, rid, rd[0]["lantai"], rd[0]["zona"], round(rs), now))
+    return True
 
 def _bersihkan_jejak_nomor(id_nomor: int):
     for key in list(halus):
@@ -107,28 +140,39 @@ async def readings(p: Pesan, _=Depends(perangkat)):
     if not q("SELECT 1 FROM reader WHERE id_reader=? AND aktif=1", (p.reader_id,)): raise HTTPException(404, "Reader tidak dikenal")
     now, ubah = int(time.time()), False
     for b in p.readings:
-        n = q("SELECT id_nomor FROM nomor_meja WHERE nomor=? AND aktif=1", (b.tag_id,))
-        if not n or b.rssi < RSSI_MIN: continue  # tag tak dikenal / sinyal di bawah ambang
-        idn, k = n[0]["id_nomor"], (n[0]["id_nomor"], p.reader_id)
-        halus[k].append(b.rssi); terakhir[k] = now
-        candidates = [(r, rata((i, r))) for (i, r), t in terakhir.items() if i == idn and now - t <= JENDELA]
-        if not candidates:
-            rid, rs = p.reader_id, float(b.rssi)
-        else:
-            rid, rs = max(candidates, key=lambda x: x[1])
-        cur = q("SELECT * FROM lokasi_terkini WHERE id_nomor=?", (idn,))
-        if cur and rid != cur[0]["id_reader"]:  # hysteresis 4 dBm
-            ck = (idn, cur[0]["id_reader"])
-            cs = rata(ck) if halus[ck] and now - terakhir.get(ck, 0) <= JENDELA else -999
-            if rs < cs + HYST: rid, rs = cur[0]["id_reader"], cs
-        rd = q("SELECT lantai,zona FROM reader WHERE id_reader=?", (rid,))[0]
-        if cur and cur[0]["id_reader"] == rid:
-            run("UPDATE lokasi_terkini SET rssi=?, diperbarui_pada=? WHERE id_nomor=?", (round(rs), now, idn))
-        else:
-            run("INSERT OR REPLACE INTO lokasi_terkini VALUES(?,?,?,?,?,?)", (idn, rid, rd["lantai"], rd["zona"], round(rs), now))
-            run("INSERT INTO riwayat_lokasi(id_nomor,id_reader,lantai,zona,rssi,waktu) VALUES(?,?,?,?,?,?)", (idn, rid, rd["lantai"], rd["zona"], round(rs), now))
-        ubah = True
+        ubah = _proses_bacaan(p.reader_id, b.tag_id, b.rssi, now) or ubah
     if ubah: siar()
+    return {"ok": True}
+
+@app.post("/api/ble-scan")
+async def ble_scan(b: ScanBle, _=Depends(perangkat)):
+    tag_id, reader_id = b.nomor.strip(), b.id_reader.strip()
+    if not tag_id or not reader_id:
+        raise HTTPException(422, "nomor dan id_reader wajib diisi")
+    if b.lantai not in (1, 2):
+        raise HTTPException(422, "lantai harus 1 atau 2")
+    if b.rssi < -127 or b.rssi > 0:
+        raise HTTPException(422, "rssi harus bernilai -127 sampai 0 dBm")
+    if b.rssi < RSSI_MIN:
+        return {"ok": True, "diabaikan": "RSSI di bawah ambang"}
+
+    rd = q("SELECT lantai,aktif FROM reader WHERE id_reader=?", (reader_id,))
+    if rd and not rd[0]["aktif"]:
+        raise HTTPException(409, "Reader tidak aktif")
+    if rd and rd[0]["lantai"] != b.lantai:
+        raise HTTPException(422, "lantai tidak sesuai dengan konfigurasi reader")
+    if not rd:
+        run("INSERT INTO reader(id_reader,nama,lantai,zona) VALUES(?,?,?,?)", (reader_id, reader_id, b.lantai, f"Lantai {b.lantai}"))
+
+    tag = q("SELECT id_nomor,aktif FROM nomor_meja WHERE nomor=?", (tag_id,))
+    if tag and not tag[0]["aktif"]:
+        raise HTTPException(409, "Tag tidak aktif")
+    if not tag:
+        c = run("INSERT INTO nomor_meja(nomor) VALUES(?)", (tag_id,))
+        run("INSERT INTO tag_ble(uuid,id_nomor) VALUES(?,?)", ("ble-" + tag_id, c.lastrowid))
+
+    if _proses_bacaan(reader_id, tag_id, b.rssi, int(time.time())):
+        siar()
     return {"ok": True}
 
 # ---- Subsistem B: okupansi ----
