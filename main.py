@@ -2,7 +2,7 @@
 Peran: admin (CRUD) dan karyawan (hanya baca). Jalankan: uvicorn main:app --host 0.0.0.0 --port 8000"""
 import asyncio, hashlib, json, os, secrets, sqlite3, time
 from collections import defaultdict, deque
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -177,18 +177,35 @@ async def ble_scan(b: ScanBle, _=Depends(perangkat)):
 
 # ---- Subsistem B: okupansi ----
 class Ok(BaseModel):
-    id_meja: int
+    id_meja: int | None = None
+    meja: str | None = None
     status: str
 @app.post("/api/okupansi/update")
 async def ok_update(b: Ok, _=Depends(perangkat)):
-    s = b.status.upper()
+    s = b.status.strip().upper()
     if s not in ("TERISI", "KOSONG"): raise HTTPException(422, "status harus TERISI atau KOSONG")
-    if not q("SELECT 1 FROM meja_fisik WHERE id_meja=?", (b.id_meja,)): raise HTTPException(404, "Meja tidak ada")
-    cur = q("SELECT status FROM status_okupansi WHERE id_meja=?", (b.id_meja,))
+
+    if b.id_meja is None:
+        nama = (b.meja or "").strip()
+        if not nama:
+            raise HTTPException(422, "id_meja atau nama meja wajib diisi")
+        rows = q("SELECT id_meja FROM meja_fisik WHERE nama_meja=? COLLATE NOCASE", (nama,))
+        if not rows:
+            raise HTTPException(404, f"Meja '{nama}' tidak terdaftar")
+        id_meja = rows[0]["id_meja"]
+    else:
+        id_meja = b.id_meja
+        rows = q("SELECT nama_meja FROM meja_fisik WHERE id_meja=?", (id_meja,))
+        if not rows:
+            raise HTTPException(404, "Meja tidak ada")
+        if b.meja and b.meja.strip().casefold() != rows[0]["nama_meja"].strip().casefold():
+            raise HTTPException(422, "id_meja dan nama meja tidak cocok")
+
+    cur = q("SELECT status FROM status_okupansi WHERE id_meja=?", (id_meja,))
     if cur and cur[0]["status"] == s: return {"ok": True, "berubah": False}
     now = int(time.time())
-    run("INSERT OR REPLACE INTO status_okupansi VALUES(?,?,?)", (b.id_meja, s, now))
-    run("INSERT INTO riwayat_okupansi(id_meja,status,waktu) VALUES(?,?,?)", (b.id_meja, s, now))
+    run("INSERT OR REPLACE INTO status_okupansi VALUES(?,?,?)", (id_meja, s, now))
+    run("INSERT INTO riwayat_okupansi(id_meja,status,waktu) VALUES(?,?,?)", (id_meja, s, now))
     siar()
     return {"ok": True, "berubah": True}
 
@@ -236,6 +253,13 @@ async def roi_put(id_meja: int, b: Roi, _=Depends(admin)):
 @app.delete("/api/admin/roi/{id_meja}")
 async def roi_del(id_meja: int, _=Depends(admin)):
     run("DELETE FROM roi_meja WHERE id_meja=?", (id_meja,)); return {"ok": True}
+
+@app.get("/api/admin/kamera/{id_kamera}/rtsp")
+async def kamera_rtsp(id_kamera: int, response: Response, _=Depends(admin)):
+    rows = q("SELECT alamat_rtsp FROM kamera WHERE id_kamera=?", (id_kamera,))
+    if not rows: raise HTTPException(404, "Kamera tidak ada")
+    response.headers["Cache-Control"] = "no-store"
+    return {"alamat_rtsp": rows[0]["alamat_rtsp"]}
 
 TBL = {"reader": ("reader", "id_reader", ["id_reader", "nama", "lantai", "zona", "aktif"]),
        "kamera": ("kamera", "id_kamera", ["nama", "lantai", "alamat_rtsp"]),
