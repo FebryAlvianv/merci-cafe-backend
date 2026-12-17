@@ -97,6 +97,14 @@ class ScanBle(BaseModel):
 halus, terakhir = defaultdict(lambda: deque(maxlen=SAMPEL)), {}
 def rata(k): return sum(halus[k]) / len(halus[k])
 
+def _lantai_reader(reader_id: str, lantai_payload: int) -> int:
+    reader = reader_id.upper().replace("_", "-")
+    if reader.startswith(("R-", "RLT", "RT")):
+        return 1
+    if reader.startswith(("L-", "LLT")):
+        return 2
+    return lantai_payload
+
 def _proses_bacaan(reader_id: str, tag_id: str, rssi: int, now: int) -> bool:
     n = q("SELECT id_nomor FROM nomor_meja WHERE nomor=? AND aktif=1", (tag_id,))
     if not n or rssi < RSSI_MIN:
@@ -149,7 +157,8 @@ async def ble_scan(b: ScanBle, _=Depends(perangkat)):
     tag_id, reader_id = b.nomor.strip(), b.id_reader.strip()
     if not tag_id or not reader_id:
         raise HTTPException(422, "nomor dan id_reader wajib diisi")
-    if b.lantai not in (1, 2):
+    lantai = _lantai_reader(reader_id, b.lantai)
+    if lantai not in (1, 2):
         raise HTTPException(422, "lantai harus 1 atau 2")
     if b.rssi < -127 or b.rssi > 0:
         raise HTTPException(422, "rssi harus bernilai -127 sampai 0 dBm")
@@ -159,10 +168,10 @@ async def ble_scan(b: ScanBle, _=Depends(perangkat)):
     rd = q("SELECT lantai,aktif FROM reader WHERE id_reader=?", (reader_id,))
     if rd and not rd[0]["aktif"]:
         raise HTTPException(409, "Reader tidak aktif")
-    if rd and rd[0]["lantai"] != b.lantai:
+    if rd and rd[0]["lantai"] != lantai:
         raise HTTPException(422, "lantai tidak sesuai dengan konfigurasi reader")
     if not rd:
-        run("INSERT INTO reader(id_reader,nama,lantai,zona) VALUES(?,?,?,?)", (reader_id, reader_id, b.lantai, f"Lantai {b.lantai}"))
+        run("INSERT INTO reader(id_reader,nama,lantai,zona) VALUES(?,?,?,?)", (reader_id, reader_id, lantai, f"Lantai {lantai}"))
 
     tag = q("SELECT id_nomor,aktif FROM nomor_meja WHERE nomor=?", (tag_id,))
     if tag and not tag[0]["aktif"]:
@@ -216,10 +225,17 @@ async def inferensi(_=Depends(perangkat)):
 # ---- Baca (admin dan karyawan) ----
 @app.get("/api/lokasi")
 async def lokasi(_=Depends(user)):
-    return q("SELECT n.nomor,l.id_reader,l.zona,l.lantai,l.rssi,l.diperbarui_pada FROM lokasi_terkini l JOIN nomor_meja n USING(id_nomor) WHERE n.aktif=1")
+    rows = q("SELECT n.nomor,l.id_reader,l.zona,l.lantai,l.rssi,l.diperbarui_pada FROM lokasi_terkini l JOIN nomor_meja n USING(id_nomor) WHERE n.aktif=1")
+    for row in rows:
+        row["lantai"] = _lantai_reader(row["id_reader"], row["lantai"])
+    return rows
 @app.get("/api/lokasi/{nomor}/riwayat")
 async def riwayat(nomor: str, _=Depends(user)):
-    return q("SELECT r.lantai,r.zona,r.rssi,r.waktu FROM riwayat_lokasi r JOIN nomor_meja n USING(id_nomor) WHERE n.nomor=? ORDER BY r.id_riwayat DESC LIMIT 100", (nomor,))
+    rows = q("SELECT r.id_reader,r.lantai,r.zona,r.rssi,r.waktu FROM riwayat_lokasi r JOIN nomor_meja n USING(id_nomor) WHERE n.nomor=? ORDER BY r.id_riwayat DESC LIMIT 100", (nomor,))
+    for row in rows:
+        row["lantai"] = _lantai_reader(row["id_reader"], row["lantai"])
+        row.pop("id_reader", None)
+    return rows
 @app.get("/api/okupansi")
 async def okupansi(_=Depends(user)):
     return q("SELECT m.id_meja,m.nama_meja,m.lantai,m.kapasitas,s.status,s.diperbarui_pada FROM meja_fisik m JOIN status_okupansi s USING(id_meja)")
